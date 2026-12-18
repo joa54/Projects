@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Gantt - Tâches par site</title>
+<script src="https://docs.getgrist.com/grist-plugin-api.js"></script>
+<style>
+  :root{--bg:#fff;--fg:#222;--muted:#777;--grid:#e6e6e6;--bar:#3b82f6;--done:#16a34a;--ms:#f59e0b;--today:#ef4444;--site:#f3f4f6}
+  @media (prefers-color-scheme:dark){:root{--bg:#1e1e1e;--fg:#eee;--muted:#999;--grid:#333;--site:#2a2a2a}}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px system-ui,sans-serif}
+  #wrap{overflow:auto;height:100%}
+  #msg{padding:20px;color:var(--muted)}
+  text{fill:var(--fg)} .muted{fill:var(--muted)}
+  [data-kind=move]{cursor:grab} [data-kind=l],[data-kind=r]{cursor:ew-resize} svg{touch-action:none;user-select:none}
+  #ptool{position:fixed;top:4px;right:18px;z-index:5;display:flex;gap:4px} #ptool select,#pbtn{padding:3px 8px;font:12px system-ui;cursor:pointer;border:1px solid var(--grid);border-radius:4px;background:var(--bg);color:var(--fg)}
+  .row{cursor:pointer} .row:hover .lbl{font-weight:600}
+</style>
+</head>
+<body>
+<div id="ptool"><select id="pfmt" title="Format du papier"><option value="A4">A4</option><option value="A3">A3</option></select><button id="pbtn" title="Imprimer tout le diagramme">🖨 Imprimer</button></div>
+<div id="wrap"><div id="hint" style="display:none;padding:6px 10px;background:#f59e0b;color:#000"></div><div id="msg">Associez les colonnes dans le panneau de création du widget.</div><svg id="g"></svg></div>
+<script>
+const DAY = 86400000, RH = 28, HH = 44, PX = 24; // largeur étiquettes, hauteur ligne, hauteur en-tête, px/jour
+let zoom = PX;
+let LW = 280, dbg = {};
+let BASE = 280, CW = 150, EW = 130; // largeur colonne tâches / chargé d'op. / entreprise
+let rz = null, drag = null, frozen = null, ovr = null, tasksMap = {}, lastRange = {min:0,max:0};
+
+grist.ready({
+  requiredAccess: 'full',
+  columns: [
+    {name:'Tache', title:'Tâche', type:'Text'},
+    {name:'Date_debut', title:'Date début', type:'Date,DateTime'},
+    {name:'Date_fin', title:'Date fin', type:'Date,DateTime', optional:true},
+    {name:'Jalon', title:'Jalon', type:'Bool', optional:true},
+    {name:'Dependant_de', title:'Dépendant de', optional:true},
+    {name:'Site', title:'Site (regroupement)', optional:true},
+    {name:'Description', title:'Description (sous-regroupement)', optional:true},
+    {name:'Charge', title:"Chargé d'opération", optional:true},
+    {name:'Entreprise', title:'Entreprise', optional:true},
+    {name:'Etat', title:'État', optional:true}
+  ]
+});
+let last=[], colMap={};
+grist.onOptions(o => {
+  const w = o && o.colW; if (!w) return;
+  if (w.BASE) BASE = w.BASE; if (w.CW) CW = w.CW; if (w.EW) EW = w.EW;
+  if (last.length && !rz) draw(last);
+});
+grist.onRecords(async (r, m) => {
+  colMap = m || {}; ovr = null;
+  // secours : si 'Description' n'est pas transmise par l'association, lire la colonne texte directement
+  if (r.length && r[0].Description === undefined) {
+    try {
+      const t = await grist.fetchSelectedTable();
+      const col = t.desc_ref_DESCRIPTION || t.DESCRIPTION;
+      if (col) { const idx = new Map(t.id.map((id, i) => [id, i])); r.forEach(x => { x.Description = col[idx.get(x.id)]; }); }
+    } catch (err) { console.warn(err); }
+  }
+  // secours : colonne de liste de références (Chargé d'opération) -> noms depuis Var_charge_operation
+  const hasIds = v => typeof v === 'number' || (Array.isArray(v) && v.some(n => typeof n === 'number'));
+  dbg = {recu: r.length ? r[0].Charge : null};
+  if (r.length && (r[0].Charge === undefined || r.some(x => hasIds(x.Charge)))) {
+    try {
+      const t = await grist.fetchSelectedTable();
+      const raw = t.Charge_d_operation;
+      dbg.colonnes_table = Object.keys(t).filter(k => /charg/i.test(k)).join(',') || 'aucune colonne *charg*';
+      if (raw) {
+        const idx = new Map(t.id.map((id, i) => [id, i]));
+        const ref = await grist.docApi.fetchTable('Var_charge_operation');
+        const col = ref.nom || ref.NOM || Object.values(ref).find(c => Array.isArray(c) && typeof c[0] === 'string');
+        const names = new Map(ref.id.map((id, i) => [id, col ? col[i] : '']));
+        dbg.table = raw[0]; dbg.noms = names.size;
+        const conv = v => (Array.isArray(v) ? v : [v]).map(n => typeof n === 'number' ? names.get(n) : n).filter(n => n && n !== 'L');
+        r.forEach(x => {
+          const src = (x.Charge !== undefined && x.Charge !== null && x.Charge !== '' && x.Charge !== 0) ? x.Charge : raw[idx.get(x.id)];
+          x.Charge = conv(src).join(', ');
+        });
+      }
+    } catch (err) { dbg.erreur = String(err && err.message || err); console.warn(err); }
+  }
+  last = r; draw(r);
+}, {mapColumns:true});
+
+const cut = (s, px) => { const n = Math.max(3, Math.floor(px / 6.8)); s = String(s || ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+const txt = v => {
+  if (v == null || v === '' || v === 0) return '';
+  if (Array.isArray(v)) return v.filter(x => x !== 'L' && x != null && x !== 0).map(txt).filter(Boolean).join(', ');
+  if (typeof v === 'object') return v.details || '';
+  return String(v);
+};
+function toMs(v){
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return v > 1e11 ? v : v * 1000;
+  const d = Date.parse(v); return isNaN(d) ? null : d;
+}
+const fmt = ms => new Date(ms).toLocaleDateString('fr-FR',{day:'2-digit',month:'2-digit'});
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+
+function draw(records){
+  const svg = document.getElementById('g'), msg = document.getElementById('msg');
+  if (!records || !records.length || !records[0].hasOwnProperty('Tache')) { svg.innerHTML=''; msg.style.display='block'; return; }
+  const tasks = records.map(r => {
+    let s = toMs(r.Date_debut); let e = toMs(r.Date_fin);
+    if (s == null) return null;
+    const ms = !!r.Jalon, hasEnd = e != null; if (e == null || ms) e = s;
+    e = Math.max(e, s);
+    if (ovr && ovr.id === r.id) { s = ovr.s; e = ovr.e; }
+    return {id:r.id, name:r.Tache, s, e, ms, hasEnd, dep:r.Dependant_de, site:r.Site, desc:r.Description, charge:txt(r.Charge), ent:txt(r.Entreprise), etat:r.Etat};
+  }).filter(Boolean);
+  if (!tasks.length) { svg.innerHTML=''; msg.style.display='block'; msg.textContent='Aucune tâche avec une date de début.'; return; }
+  msg.style.display = 'none';
+  const hint = document.getElementById('hint');
+  const missing = [];
+  if (records[0].Description === undefined) missing.push('Description');
+  if (records[0].Charge === undefined) missing.push("Chargé d'opération");
+  if (records[0].Entreprise === undefined) missing.push('Entreprise');
+  if (missing.length) { hint.style.display = 'block'; hint.textContent = 'Non associé dans le panneau de droite : ' + missing.join(', ') + ' (colonnes reçues : ' + Object.keys(records[0]).join(', ') + ')'; } else hint.style.display = 'none';
+  if (records[0].Charge !== undefined && !tasks.some(t => t.charge)) { hint.style.display = 'block'; hint.textContent = (missing.length ? hint.textContent + ' | ' : '') + "Diagnostic chargé d'op. : " + JSON.stringify(dbg); }
+
+  // regroupement par site
+  const lab = v => v == null || v === '' || v === 0 ? '' : (typeof v === 'object' ? (v.details || '') : String(v));
+  const label = t => lab(t.site);
+  const groups = new Map();
+  tasks.forEach(t => { const k = label(t); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); });
+  const rows = [];
+  groups.forEach((list, k) => {
+    const dg = new Map();
+    list.forEach(t => { const d = lab(t.desc); if (!dg.has(d)) dg.set(d, []); dg.get(d).push(t); });
+    const dlist = [...dg.entries()].map(([d, l]) => { l.sort((a,b)=>a.s-b.s); return {d, l}; }).sort((a,b)=>a.l[0].s-b.l[0].s);
+    const hasSite = groups.size > 1 || k, showDesc = dlist.length > 1 || dlist[0].d !== '';
+    if (hasSite) rows.push({site:k || '(sans site)'});
+    dlist.forEach(g => {
+      if (showDesc) rows.push({desc:g.d || '(sans description)'});
+      g.l.forEach(t => rows.push({t, indent: showDesc ? 32 : hasSite ? 18 : 8}));
+    });
+  });
+
+  const showCh = records[0].Charge !== undefined, showEn = records[0].Entreprise !== undefined;
+  LW = BASE + (showCh ? CW : 0) + (showEn ? EW : 0);
+  tasksMap = Object.fromEntries(tasks.map(t => [t.id, t]));
+  let min = Math.min(...tasks.map(t=>t.s)) - 3*DAY, max = Math.max(...tasks.map(t=>t.e)) + 5*DAY;
+  if (drag && frozen) { min = frozen.min; max = frozen.max; } else lastRange = {min, max};
+  const days = Math.ceil((max-min)/DAY), W = LW + days*zoom, H = HH + rows.length*RH + 10;
+  const X = ms => LW + (ms-min)/DAY*zoom;
+  let o = '';
+
+  // en-tête : mois + jours/semaines
+  let d = new Date(min); d.setDate(1);
+  for (; d.getTime() < max; d.setMonth(d.getMonth()+1)) {
+    const x = Math.max(X(d.getTime()), LW);
+    o += `<line x1="${x}" x2="${x}" y1="0" y2="${H}" stroke="var(--grid)"/>`;
+    o += `<text x="${x+4}" y="16" font-weight="600">${d.toLocaleDateString('fr-FR',{month:'long',year:'numeric'})}</text>`;
+  }
+  const step = zoom >= 18 ? 1 : zoom >= 8 ? 7 : 14;
+  for (let t = Math.ceil(min/DAY)*DAY; t < max; t += DAY) {
+    const dt = new Date(t), idx = Math.round((t-min)/DAY);
+    if (step === 1 || (step === 7 && dt.getDay() === 1) || (step === 14 && dt.getDay() === 1 && idx % 14 < 7))
+      o += `<text class="muted" x="${X(t)+2}" y="36" font-size="10">${dt.getDate()}</text>`;
+    if (dt.getDay() === 0 || dt.getDay() === 6)
+      o += `<rect x="${X(t)}" y="${HH}" width="${zoom}" height="${H-HH}" fill="var(--site)" opacity=".5"/>`;
+  }
+  o += `<line x1="0" x2="${W}" y1="${HH}" y2="${HH}" stroke="var(--grid)"/>`;
+  if (showCh) o += `<text class="muted" x="${BASE+6}" y="36" font-size="11" font-weight="600">Chargé d'op.</text><line x1="${BASE}" x2="${BASE}" y1="0" y2="${H}" stroke="var(--grid)"/>`;
+  if (showEn) { const ex = BASE + (showCh ? CW : 0); o += `<text class="muted" x="${ex+6}" y="36" font-size="11" font-weight="600">Entreprise</text><line x1="${ex}" x2="${ex}" y1="0" y2="${H}" stroke="var(--grid)"/>`; }
+
+  // lignes
+  const pos = {}, byName = {};
+  rows.forEach((r,i) => {
+    const y = HH + i*RH;
+    if (r.site !== undefined) {
+      o += `<rect x="0" y="${y}" width="${W}" height="${RH}" fill="var(--site)"/><text x="8" y="${y+18}" font-weight="700">${esc(r.site)}</text>`;
+    } else if (r.desc !== undefined) {
+      o += `<rect x="0" y="${y}" width="${W}" height="${RH}" fill="var(--site)" opacity=".45"/><text x="18" y="${y+18}" font-weight="600">${esc(r.desc)}</text>`;
+    } else {
+      const t = r.t; pos[t.id] = {y: y+RH/2, t}; byName[label(t) + '||' + t.name] = t.id; if (!(t.name in byName)) byName[t.name] = t.id;
+    }
+  });
+  rows.forEach((r,i) => {
+    if (!r.t) return; const t = r.t, y = HH + i*RH, cy = y + RH/2;
+    const done = /termin|fini|fait|clos|réalis|realis/i.test(t.etat||'');
+    const col = t.ms ? 'var(--ms)' : done ? 'var(--done)' : 'var(--bar)';
+    o += `<g class="row" data-id="${t.id}"><title>${esc(t.name)} — ${fmt(t.s)}${t.ms?'':' → '+fmt(t.e)}${t.etat?' ('+esc(t.etat)+')':''}${t.charge?' — '+esc(t.charge):''}${t.ent?' — '+esc(t.ent):''}</title>`;
+    o += `<text class="lbl" x="${r.indent}" y="${cy+4}">${esc(cut(t.name || '', BASE - r.indent - 8))}</text>`;
+    if (showCh) o += `<text x="${BASE+6}" y="${cy+4}" font-size="12">${esc(cut(t.charge, CW - 12))}</text>`;
+    if (showEn) o += `<text x="${BASE+(showCh?CW:0)+6}" y="${cy+4}" font-size="12">${esc(cut(t.ent, EW - 12))}</text>`;
+    if (t.ms) {
+      const x = X(t.s) + zoom/2;
+      o += `<polygon points="${x},${cy-8} ${x+8},${cy} ${x},${cy+8} ${x-8},${cy}" fill="${col}" data-kind="move"/>`;
+    } else {
+      const x = X(t.s), w = Math.max((t.e-t.s)/DAY+1, 1)*zoom;
+      o += `<rect x="${x}" y="${cy-8}" width="${w}" height="16" rx="3" fill="${col}" data-kind="move"/>`;
+      o += `<rect x="${x}" y="${cy-8}" width="6" height="16" rx="2" fill="#fff" fill-opacity=".35" data-kind="l"/><rect x="${x+w-6}" y="${cy-8}" width="6" height="16" rx="2" fill="#fff" fill-opacity=".35" data-kind="r"/>`;
+      if (drag && drag.id === t.id) o += `<text x="${x+w+8}" y="${cy+4}" font-size="11">${fmt(t.s)} → ${fmt(t.e)}</text>`;
+      if (w > 70) o += `<text x="${x+6}" y="${cy+4}" font-size="10" style="fill:#fff;pointer-events:none">${fmt(t.s)} → ${fmt(t.e)}</text>`;
+    }
+    o += `</g>`;
+  });
+
+  // dépendances (flèches)
+  rows.forEach(r => {
+    if (!r.t || r.t.dep == null || r.t.dep === '' || r.t.dep === 0) return;
+    const dep = r.t.dep, pid = typeof dep === 'number' ? dep : (byName[label(r.t) + '||' + dep] ?? byName[dep]);
+    const from = pos[pid], to = pos[r.t.id]; if (!from) return;
+    const x1 = X(from.t.e) + (from.t.ms ? zoom/2 + 8 : zoom), x2 = X(r.t.s) + (r.t.ms ? zoom/2 - 8 : 0);
+    const mx = Math.max(x1 + 8, 0);
+    o += `<path d="M${x1},${from.y} H${mx} V${to.y} H${x2-4}" fill="none" stroke="var(--muted)" stroke-width="1.2"/>`;
+    o += `<polygon points="${x2},${to.y} ${x2-6},${to.y-3.5} ${x2-6},${to.y+3.5}" fill="var(--muted)"/>`;
+  });
+
+  // aujourd'hui
+  const now = Date.now(); if (now > min && now < max)
+    o += `<line x1="${X(now)}" x2="${X(now)}" y1="${HH}" y2="${H}" stroke="var(--today)" stroke-width="1.5" stroke-dasharray="4 3"/>`;
+
+  // poignées de redimensionnement des colonnes
+  const hx = (x, col) => `<rect x="${x-4}" y="0" width="8" height="${H}" fill="transparent" data-col="${col}" style="cursor:col-resize"/>`;
+  o += hx(BASE, 'name'); if (showCh) o += hx(BASE + CW, 'charge'); if (showEn) o += hx(LW, 'ent');
+  svg.setAttribute('width', W); svg.setAttribute('height', H);
+  svg.innerHTML = o;
+  svg.querySelectorAll('.row').forEach(g => g.onclick = () => grist.setCursorPos({rowId: +g.dataset.id}));
+}
+
+
+// ---- Glisser-déposer : déplacer une tâche ou changer une extrémité ----
+const svgEl = document.getElementById('g');
+svgEl.addEventListener('pointerdown', e => {
+  const col = e.target.dataset && e.target.dataset.col;
+  if (col) { rz = {col, x0: e.clientX, w0: col === 'name' ? BASE : col === 'charge' ? CW : EW}; svgEl.setPointerCapture(e.pointerId); e.preventDefault(); return; }
+  const k = e.target.dataset && e.target.dataset.kind; if (!k) return;
+  const id = +e.target.closest('.row').dataset.id, t = tasksMap[id]; if (!t) return;
+  drag = {k, id, x0:e.clientX, s0:t.s, e0:t.e, hasEnd:t.hasEnd, d:0};
+  frozen = {min:lastRange.min, max:lastRange.max + 20*DAY};
+  svgEl.setPointerCapture(e.pointerId); e.preventDefault();
+});
+svgEl.addEventListener('pointermove', e => {
+  if (rz) {
+    const w = Math.max(rz.col === 'name' ? 120 : 70, Math.round(rz.w0 + e.clientX - rz.x0));
+    if (rz.col === 'name') BASE = w; else if (rz.col === 'charge') CW = w; else EW = w;
+    draw(last); return;
+  }
+  if (!drag) return;
+  const dur = Math.round((drag.e0 - drag.s0)/DAY);
+  let d = Math.round((e.clientX - drag.x0)/zoom);
+  if (drag.k === 'l') d = Math.min(d, dur);
+  if (drag.k === 'r') d = Math.max(d, -dur);
+  if (drag.k !== 'r') d = Math.max(d, Math.ceil((frozen.min - drag.s0)/DAY));
+  if (d === drag.d) return; drag.d = d;
+  ovr = {id:drag.id, s: drag.k === 'r' ? drag.s0 : drag.s0 + d*DAY, e: drag.k === 'l' ? drag.e0 : drag.e0 + d*DAY};
+  draw(last);
+});
+svgEl.addEventListener('pointerup', async e => {
+  if (rz) { rz = null; try { grist.setOption('colW', {BASE, CW, EW}); } catch (err) { console.warn(err); } return; }
+  if (!drag) return; const dr = drag; drag = null; frozen = null;
+  if (!dr.d) { ovr = null; draw(last); grist.setCursorPos({rowId: dr.id}); return; }
+  const f = {};
+  if (dr.k === 'move' || dr.k === 'l') f.Date_debut = Math.round(ovr.s/1000);
+  if (dr.k === 'r' || (dr.k === 'move' && dr.hasEnd)) f.Date_fin = Math.round(ovr.e/1000);
+  try { await grist.getTable().update({id: dr.id, fields: Object.fromEntries(Object.entries(f).filter(([k]) => colMap[k]).map(([k,v]) => [colMap[k], v]))}); }
+  catch (err) { ovr = null; draw(last); alert('Modification impossible : ' + err.message); }
+});
+svgEl.addEventListener('pointercancel', () => { rz = null; drag = null; frozen = null; ovr = null; draw(last); });
+
+
+// ---- Impression : tout le diagramme sur la largeur d'une page A4 paysage ----
+document.getElementById('pbtn').onclick = () => {
+  const fmt = document.getElementById('pfmt').value, A3 = fmt === 'A3', tw = A3 ? 1630 : 1150, mh = A3 ? '273mm' : '186mm';
+  const old = zoom, days = Math.max(1, (lastRange.max - lastRange.min) / DAY);
+  zoom = Math.min(24, Math.max(5, (tw - LW) / days));
+  draw(last);
+  const w0 = svgEl.getAttribute('width'), h0 = svgEl.getAttribute('height');
+  const markup = svgEl.outerHTML.replace(/^<svg /, `<svg viewBox="0 0 ${w0} ${h0}" `);
+  zoom = old; draw(last);
+  const page = `<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Diagramme de Gantt</title><style>
+@page{size:${fmt} landscape;margin:0}
+:root{--fg:#222;--muted:#777;--grid:#ddd;--bar:#3b82f6;--done:#16a34a;--ms:#f59e0b;--today:#ef4444;--site:#f0f0f0}
+body{margin:0;padding:8mm 8mm 0;background:#fff;color:#222;font:13px system-ui,sans-serif}
+svg{width:100%;height:auto;max-height:${mh};display:block}
+#foot{position:fixed;left:0;right:0;bottom:6mm;text-align:center;font-size:11px;color:#555}
+text{fill:var(--fg)} .muted{fill:var(--muted)}
+</style></head><body>${markup}<div id="foot">Imprimé le ${new Date().toLocaleString('fr-FR', {dateStyle:'long', timeStyle:'short'})}</div><script>onload=()=>setTimeout(()=>print(),300)<\/script></body></html>`;
+  const w = window.open('', '_blank');
+  if (w) { w.document.open(); w.document.write(page); w.document.close(); return; }
+  // secours : téléchargement d'un fichier HTML à ouvrir puis imprimer
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([page], {type:'text/html'}));
+  a.download = 'gantt.html'; a.click();
+};
+
+// zoom : Ctrl + molette
+document.getElementById('wrap').addEventListener('wheel', e => {
+  if (!e.ctrlKey) return; e.preventDefault();
+  zoom = Math.min(60, Math.max(4, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
+  draw(last);
+}, {passive:false});
+</script>
+</body>
+</html>
